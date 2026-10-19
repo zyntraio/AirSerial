@@ -86,8 +86,19 @@ void bridge_serial_flush(void);
  *   } */
 typedef struct bridge_serial_subscriber bridge_serial_subscriber_t;
 
-/* 注册订阅者：返回句柄，失败返回 NULL。名字用于日志（最多 16 字） */
+/* 注册订阅者：返回句柄，失败返回 NULL。名字用于日志（最多 16 字）
+ * 默认：全尺寸环 + 参与拥塞门（零丢字节通道，esptool 类） */
 bridge_serial_subscriber_t *bridge_serial_subscribe(const char *name);
+
+/* 分级注册（v0.4.0 背压完整性）：
+ *   ring_size     环容量（0 = 默认 BRIDGE_SERIAL_SUB_RING_SIZE）。
+ *                 webterm 类人眼阅读流量用小环（4KB），省无 PSRAM 板的内部 RAM
+ *   congestion_aware 是否参与拥塞门。false = best-effort 通道：环满丢自己的
+ *                 数据，绝不因它关门拖累零丢字节通道（网页终端卡顿不应
+ *                 停掉 esptool 的 TX；UART 无流控，反向限制它没有意义） */
+bridge_serial_subscriber_t *bridge_serial_subscribe_sized(const char *name,
+                                                          size_t ring_size,
+                                                          bool congestion_aware);
 
 /* 订阅者取数据（任务上下文）。接口同 bridge_serial_read 但从独立小环读 */
 size_t bridge_serial_sub_read(bridge_serial_subscriber_t *sub,

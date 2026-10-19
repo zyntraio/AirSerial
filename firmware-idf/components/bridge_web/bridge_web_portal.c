@@ -24,10 +24,13 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #include <string.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #define TAG "bridge_web"
 
@@ -40,6 +43,12 @@ static char           s_ap_ssid[33] = {0};
 #define WS_TASK_STACK   4096
 #define WS_TASK_PRIO    4
 #define WS_RX_BUF_SIZE  256
+/* webterm 订阅者环：人眼阅读流量，4KB 足够（@115200 ≈0.35s 突发缓冲）。
+ * best-effort（不参与拥塞门）——网页终端卡顿不应停掉 esptool 的 TX */
+#define WS_SUB_RING_SIZE 4096
+/* WS 帧发送互斥：ws_fwd 与 CLI 回复（httpd 控制线程）并发写同一 fd，
+ * 两次 httpd_socket_send（hdr+payload）之间绝不能插入别人的帧 */
+static SemaphoreHandle_t s_ws_send_lock;
 
 static volatile int  s_ws_client_count;
 static int           s_ws_client_fd = -1;  /* 当前 WS 客户端 socket fd（单客户端简化）*/
@@ -51,6 +60,7 @@ static char           s_ap_ip[16] = "192.168.4.1";
 /* — 前向声明 — */
 static esp_err_t ws_term_handler(httpd_req_t *req);
 static esp_err_t ws_post_handshake_cb(httpd_req_t *req);
+static esp_err_t ws_send_text_frame(int fd, const uint8_t *payload, size_t len);
 static void ws_forward_task(void *arg);
 
 /* 探针路径表（OS 联网检测 URL），命中即 302 回首页 */
@@ -727,6 +737,15 @@ esp_err_t bridge_web_portal_start(const char *ap_ssid, const char *ap_ip)
     cfg.task_priority = 6;
     cfg.core_id = 1;                /* 扔 CPU1！跟 USB Host (CPU0) 物理隔离，永不饿死 */
 
+    /* WS 帧发送互斥（ws_fwd 任务 与 CLI 回复 handler 并发写同一 fd） */
+    if (s_ws_send_lock == NULL) {
+        s_ws_send_lock = xSemaphoreCreateMutex();
+        if (!s_ws_send_lock) {
+            ESP_LOGE(TAG, "ws send lock create failed");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
     esp_err_t ret = httpd_start(&s_httpd, &cfg);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(ret));
@@ -759,9 +778,17 @@ esp_err_t bridge_web_portal_stop(void)
     bridge_web_dns_stop();
 #endif
 
-    /* 停 WebSocket */
+    /* 停 WebSocket：失效 fd + 停泵。订阅者由 ws_fwd 自摘（它可能正持
+     * s_ws_sub 在 sub_read 中，其他线程直接 unsubscribe = use-after-free）。
+     * 等它退出；极端情况（任务创建失败/已僵死）兜底代摘 */
     s_ws_task_running = false;
+    s_ws_client_fd = -1;
     s_ws_client_count = 0;
+    int wait_ms = 500;
+    while (s_ws_sub && wait_ms > 0) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        wait_ms -= 50;
+    }
     if (s_ws_sub) {
         bridge_serial_unsubscribe(s_ws_sub);
         s_ws_sub = NULL;
@@ -799,6 +826,21 @@ esp_err_t bridge_web_add_uri_handler(const httpd_uri_t *uri)
  *  浏览器 ↔ WebSocket ↔ bridge_serial ↔ bridge_uart ↔ 目标板
  * ================================================================ */
 
+/* WS 客户端摘除（fd 失效 + 关会话）。
+ * ★订阅者（unsubscribe）只能由 ws_forward_task 自己摘：其他线程在
+ * ws_fwd 正持 s_ws_sub 做 sub_read 时直接 unsubscribe = use-after-free。
+ * webterm 是 best-effort 通道（不参与拥塞门），即使残留一两百毫秒
+ * 也绝不会拖死零丢字节通道的 TX；ws_fwd 下一轮 fd<0 即自摘。 */
+static void ws_detach_client(const char *reason, int stale_fd)
+{
+    s_ws_client_fd = -1;
+    s_ws_client_count = 0;
+    if (stale_fd >= 0 && s_httpd) {
+        httpd_sess_trigger_close(s_httpd, stale_fd);
+    }
+    ESP_LOGI(TAG, "[WS] client detached (%s)", reason);
+}
+
 /* WebSocket 转发 task：从 bridge_serial subscriber 读 UART RX 数据，通过 WebSocket 发给客户端 */
 static void ws_forward_task(void *arg)
 {
@@ -806,31 +848,43 @@ static void ws_forward_task(void *arg)
     uint8_t buf[WS_RX_BUF_SIZE];
 
     while (s_ws_task_running) {
-        /* 没有客户端 fd 时让出 CPU */
+        /* 没有客户端时自摘订阅者——幽灵环唯一合法清理点：只有本任务
+         * 持有 s_ws_sub 指针，其他线程 unsubscribe = use-after-free */
         int fd = s_ws_client_fd;
         if (fd < 0) {
+            if (s_ws_sub) {
+                bridge_serial_unsubscribe(s_ws_sub);
+                s_ws_sub = NULL;
+                ESP_LOGI(TAG, "[WS] subscriber freed (no client)");
+            }
             vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (!s_ws_sub) {
+            /* 新客户端刚接入，订阅者由 post_handshake 的 ensure 补建（瞬时窗口） */
+            vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
 
         /* 订阅者从独立小环读数据 */
         size_t n = bridge_serial_sub_read(s_ws_sub, buf, sizeof(buf), 50);
         if (n > 0) {
-            httpd_ws_frame_t frame;
-            memset(&frame, 0, sizeof(frame));
-            frame.payload = buf;
-            frame.len = n;
-            frame.type = HTTPD_WS_TYPE_TEXT;
-            esp_err_t ret = httpd_ws_send_data(s_httpd, fd, &frame);
+            esp_err_t ret = ws_send_text_frame(fd, buf, n);
             if (ret != ESP_OK) {
-                /* 客户端断了，清掉 fd */
-                ESP_LOGW(TAG, "[WS] send failed: %s, client gone", esp_err_to_name(ret));
-                s_ws_client_fd = -1;
-                s_ws_client_count = 0;
+                /* 发送失败 = 客户端死了或 SNDTIMEO(5s) 超时：摘除并关会话，
+                 * 绝不重试——queue_work 式死等会拖死整个桥的 TX */
+                ESP_LOGW(TAG, "[WS] send failed: %s, detach fd=%d",
+                         esp_err_to_name(ret), fd);
+                ws_detach_client("send failed", fd);
             }
         }
     }
 
+    /* 退出前自摘订阅者（portal_stop 只等待 + 兜底，不代摘） */
+    if (s_ws_sub) {
+        bridge_serial_unsubscribe(s_ws_sub);
+        s_ws_sub = NULL;
+    }
     ESP_LOGI(TAG, "[WS] forward task stopped");
     vTaskDelete(NULL);
 }
@@ -838,8 +892,10 @@ static void ws_forward_task(void *arg)
 static void ws_ensure_sub_and_task(void)
 {
     if (!s_ws_sub) {
-        s_ws_sub = bridge_serial_subscribe("webterm");
-        ESP_LOGI(TAG, "[WS] subscriber registered: %p", s_ws_sub);
+        /* 4KB 小环 + best-effort：不参与拥塞门，环满丢自己的数据，
+         * 绝不连累 esptool 零丢字节通道（网页终端卡≠停掉烧录） */
+        s_ws_sub = bridge_serial_subscribe_sized("webterm", WS_SUB_RING_SIZE, false);
+        ESP_LOGI(TAG, "[WS] subscriber registered (4KB best-effort): %p", s_ws_sub);
     }
     if (!s_ws_task_running) {
         s_ws_task_running = true;
@@ -859,9 +915,17 @@ static void ws_ensure_sub_and_task(void)
 static esp_err_t ws_post_handshake_cb(httpd_req_t *req)
 {
     int fd = httpd_req_to_sockfd(req);
+
+    /* 发送超时 5s：httpd 内核 socket 无默认超时，ws_fwd 的 send 遇客户端
+     * 僵死会永久阻塞——超时返回错误后由 ws_fwd 摘除会话 */
+    struct timeval snd_to = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
+
     int old = s_ws_client_fd;
     if (old >= 0 && old != fd && s_httpd) {
         ESP_LOGW(TAG, "[WS] replacing stale client fd=%d with fd=%d", old, fd);
+        /* 先失效 fd（ws_fwd 下一轮自摘订阅者），再关旧会话 */
+        s_ws_client_fd = -1;
         httpd_sess_trigger_close(s_httpd, old);
     }
     ESP_LOGI(TAG, "[WS] client connected, fd=%d", fd);
@@ -887,11 +951,13 @@ static esp_err_t ws_send_text_frame(int fd, const uint8_t *payload, size_t len)
         hdr[hlen++] = (uint8_t)(len >> 8);
         hdr[hlen++] = (uint8_t)len;
     }
-    if (httpd_socket_send(s_httpd, fd, (const char *)hdr, hlen, 0) < 0) {
-        return ESP_FAIL;
-    }
-    return httpd_socket_send(s_httpd, fd, (const char *)payload, len, 0) < 0
-           ? ESP_FAIL : ESP_OK;
+    /* 互斥保护 hdr+payload 原子性：ws_fwd 与 CLI 回复（httpd 控制线程）
+     * 并发写同一 fd，两段 send 之间绝不能插入别人的帧（WS 帧流会错位） */
+    if (s_ws_send_lock) xSemaphoreTake(s_ws_send_lock, portMAX_DELAY);
+    int r1 = httpd_socket_send(s_httpd, fd, (const char *)hdr, hlen, 0);
+    int r2 = (r1 >= 0) ? httpd_socket_send(s_httpd, fd, (const char *)payload, len, 0) : -1;
+    if (s_ws_send_lock) xSemaphoreGive(s_ws_send_lock);
+    return (r1 < 0 || r2 < 0) ? ESP_FAIL : ESP_OK;
 }
 
 /* CLI 回复 → WS TEXT 帧（bridge_cli_process 通道注入，handler 上下文同步发） */

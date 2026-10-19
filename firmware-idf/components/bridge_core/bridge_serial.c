@@ -44,15 +44,15 @@ static bridge_serial_transport_t s_transport;
 static TaskHandle_t s_tx_task_hdl;
 static volatile bool s_inited;
 
-/* P0 端到端拥塞门：任一订阅者环空间低于高水位 → 关门，tx_task 停止从 TX 环
- * 抽数（=停止往物理 UART 送），TX 环涨满后 write() 阻塞 → TCP 接收窗口关闭 →
- * PC 停发，实现零丢字节背压。所有订阅者排空到低水位后开门（迟滞防抖）。
+/* P0 端到端拥塞门：任一【拥塞感知】订阅者环空间低于高水位 → 关门，tx_task
+ * 停止从 TX 环抽数（=停止往物理 UART 送），TX 环涨满后 write() 阻塞 → TCP
+ * 接收窗口关闭 → PC 停发，实现零丢字节背压。所有感知订阅者排空到低水位后
+ * 开门（迟滞防抖）。best-effort 订阅者（webterm）不参与门——它本来就丢字节，
+ * 参与只会拖累零丢字节通道。
  * ★水位必须随订阅者环尺寸等比缩放！固定 20KB/32KB 在小环（ADV 16KB 无 PSRAM）
  * 上会永久关门：环总容量 < 高水位 → 收到首字节即关门，永远达不到低水位 →
  * tx_task 卡死 → TX 方向静默全死（RX 不受影响，正好是回环测不出的盲区）。
  * 原设计 48KB 环：20KB=42%、32KB=67%，用分数表达式精确还原。 */
-#define CONGEST_HIGH_WATER   (BRIDGE_SERIAL_SUB_RING_SIZE * 5 / 12)  /* ≈42% 关门 */
-#define CONGEST_LOW_WATER    (BRIDGE_SERIAL_SUB_RING_SIZE * 2 / 3)   /* ≈67% 开门 */
 static volatile bool s_congested;
 
 static volatile size_t s_rx_bytes;       /* on_rx 进入管道的字节（≈UART 实收） */
@@ -72,6 +72,8 @@ typedef struct bridge_serial_subscriber {
     StreamBufferHandle_t ring;
     TaskHandle_t reader;
     volatile size_t drop_cnt;  /* 零超时入环失败计数 */
+    size_t ring_size;          /* 实际环容量（水位按它等比算，勿用编译期常量） */
+    bool congestion_aware;     /* false=best-effort：环满丢自己，不参与关门 */
     uint8_t *storage;          /* 非 NULL=PSRAM 静态创建的数据区（NULL=动态分配） */
     void *ctrl;                /* 静态创建时的 StaticStreamBuffer_t 控制块（内部 RAM） */
     struct bridge_serial_subscriber *free_next;
@@ -80,6 +82,17 @@ typedef struct bridge_serial_subscriber {
 static bridge_serial_subscriber_t s_sub_pool[BRIDGE_SERIAL_MAX_SUBSCRIBERS];
 static bridge_serial_subscriber_t *s_sub_free;
 static SemaphoreHandle_t s_sub_lock;
+
+/* 拥塞门水位（定义在结构体之后，需访问 ring_size 字段）。
+ * 原设计 48KB 环：20KB=42%、32KB=67%，用分数表达式精确还原。 */
+static inline size_t sub_congest_high(const bridge_serial_subscriber_t *sub)
+{
+    return sub->ring_size * 5 / 12;   /* ≈42% 关门 */
+}
+static inline size_t sub_congest_low(const bridge_serial_subscriber_t *sub)
+{
+    return sub->ring_size * 2 / 3;    /* ≈67% 开门 */
+}
 
 /* ser_tx：核心唯一的物理发送者。空环时睡在通知上，由 write 唤醒 */
 static void tx_task(void *arg)
@@ -248,9 +261,11 @@ bool bridge_serial_on_rx(const uint8_t *data, size_t len)
             if (w < len) {
                 sub->drop_cnt++;
             }
-            /* 入环后剩余空间低于水位才关门：本批已占空间计入，余量精确 */
-            if (!s_congested &&
-                xStreamBufferSpacesAvailable(sub->ring) < CONGEST_HIGH_WATER) {
+            /* 拥塞门只看感知订阅者（零丢字节通道）；best-effort 环满丢自己，
+             * 它的空间水位不能关门——否则网页终端卡顿会停掉 esptool 的 TX */
+            if (sub->congestion_aware &&
+                !s_congested &&
+                xStreamBufferSpacesAvailable(sub->ring) < sub_congest_high(sub)) {
                 s_congested = true;
                 s_rx_backpressure++;
             }
@@ -263,15 +278,16 @@ bool bridge_serial_on_rx(const uint8_t *data, size_t len)
     return true;
 }
 
-/* 检查开门条件：所有现存订阅者环剩余空间均 ≥ 低水位则开门并唤醒 tx_task。
- * 必须在持 s_sub_lock 时调用（与 on_rx 的关门检查互斥）。 */
+/* 检查开门条件：所有现存【感知】订阅者环剩余空间均 ≥ 低水位则开门并唤醒
+ * tx_task。必须在持 s_sub_lock 时调用（与 on_rx 的关门检查互斥）。 */
 static void congestion_maybe_clear_locked(void)
 {
     if (!s_congested) return;
     for (int i = 0; i < BRIDGE_SERIAL_MAX_SUBSCRIBERS; i++) {
         bridge_serial_subscriber_t *sub = &s_sub_pool[i];
         if (sub->ring == NULL) continue;
-        if (xStreamBufferSpacesAvailable(sub->ring) < CONGEST_LOW_WATER) {
+        if (!sub->congestion_aware) continue; /* best-effort 不设门槛 */
+        if (xStreamBufferSpacesAvailable(sub->ring) < sub_congest_low(sub)) {
             return; /* 仍有慢消费者，维持关门 */
         }
     }
@@ -373,9 +389,19 @@ int bridge_serial_sub_stats_all(bridge_serial_sub_stats_t *out, int max_out)
 
 bridge_serial_subscriber_t *bridge_serial_subscribe(const char *name)
 {
+    return bridge_serial_subscribe_sized(name, 0, true);
+}
+
+bridge_serial_subscriber_t *bridge_serial_subscribe_sized(const char *name,
+                                                          size_t ring_size,
+                                                          bool congestion_aware)
+{
     if (!s_inited || s_sub_lock == NULL) {
         ESP_LOGE(TAG, "subscribe: not inited");
         return NULL;
+    }
+    if (ring_size == 0) {
+        ring_size = BRIDGE_SERIAL_SUB_RING_SIZE;
     }
 
     xSemaphoreTake(s_sub_lock, portMAX_DELAY);
@@ -389,17 +415,17 @@ bridge_serial_subscriber_t *bridge_serial_subscribe(const char *name)
     /* 数据区优先放 PSRAM：WiFi 初始化后内部 RAM 已无 16KB 连续块，
      * 第二个订阅者走内部动态分配必然失败（rfc2217 起不来）。
      * 控制块（小）留内部 RAM；无 PSRAM 的板子回退原动态分配。 */
-    sub->storage = heap_caps_malloc(BRIDGE_SERIAL_SUB_RING_SIZE, MALLOC_CAP_SPIRAM);
+    sub->storage = heap_caps_malloc(ring_size, MALLOC_CAP_SPIRAM);
     sub->ctrl = pvPortMalloc(sizeof(StaticStreamBuffer_t));
     if (sub->storage != NULL && sub->ctrl != NULL) {
-        sub->ring = xStreamBufferCreateStatic(BRIDGE_SERIAL_SUB_RING_SIZE, 1,
+        sub->ring = xStreamBufferCreateStatic(ring_size, 1,
                                               sub->storage,
                                               (StaticStreamBuffer_t *)sub->ctrl);
     }
     if (sub->ring == NULL) {
         if (sub->storage) { heap_caps_free(sub->storage); sub->storage = NULL; }
         if (sub->ctrl) { vPortFree(sub->ctrl); sub->ctrl = NULL; }
-        sub->ring = xStreamBufferCreate(BRIDGE_SERIAL_SUB_RING_SIZE, 1);
+        sub->ring = xStreamBufferCreate(ring_size, 1);
     }
     if (sub->ring == NULL) {
         sub->free_next = s_sub_free;
@@ -410,6 +436,8 @@ bridge_serial_subscriber_t *bridge_serial_subscribe(const char *name)
     }
     sub->reader = NULL;
     sub->drop_cnt = 0;
+    sub->ring_size = ring_size;
+    sub->congestion_aware = congestion_aware;
     sub->free_next = NULL;
     if (name) {
         snprintf(sub->name, sizeof(sub->name), "%s", name);
