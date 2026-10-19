@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include "sdkconfig.h"
 #include "esp_err.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -28,14 +29,20 @@ extern "C" {
 #endif
 
 /* TX 环形缓冲容量（PC→串口方向）。数据区放 PSRAM。 */
-#define BRIDGE_SERIAL_RING_SIZE   32768
-
+#if defined(CONFIG_BOARD_TYPE_CARD_PUTER_ADV)
+/* Cardputer ADV 无 PSRAM：WiFi 初始化后内部 RAM 无 48KB 连续块，
+ * 必须用较小环 + 内部 RAM 回退 */
+#define BRIDGE_SERIAL_RING_SIZE      16384
+#define BRIDGE_SERIAL_SUB_RING_SIZE  16384
+#else
+#define BRIDGE_SERIAL_RING_SIZE      32768
 /* 订阅者环容量（v0.3.1 P0 fanout: TCP + RFC2217 + WS 都走这里）：
  * 48KB PSRAM 吸收回环在途数据——拥塞门关闭后在途上限≈UART 双向驱动缓冲
  * 16KB+FIFO，门限 20KB 保证零丢字节（大缓冲换确定性，PSRAM 无功耗成本）。
  * on_rx 零超时写入；入环后剩余 <20KB 关门 / 全部 ≥32KB 开门（迟滞 12KB）。
  * 数据区从 PSRAM 静态分配，无 PSRAM 回退内部 RAM */
 #define BRIDGE_SERIAL_SUB_RING_SIZE  49152
+#endif
 #define BRIDGE_SERIAL_MAX_SUBSCRIBERS  6  /* tcp + rfc + ws + 预留 3 */
 
 /* 板级发送回调：把 len 字节送出物理串口（阻塞到传输完成或超时）。

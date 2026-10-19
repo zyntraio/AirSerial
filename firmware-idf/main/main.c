@@ -674,12 +674,12 @@ void app_main(void)
     /* bridge_serial_init 必须有 transport，先传 dummy send，UART/USB Host 会热替换 */
     ESP_ERROR_CHECK(bridge_serial_init(&s_dummy_transport));
 
-    /* —— 3b. UART transport（GPIO4/5, UART1, 115200 8N1）—— */
+    /* —— 3b. UART transport（默认 115200 8N1，引脚由 bridge_uart.h 按板分叉）—— */
     /* 默认启用：简单可靠，不需要 USB Host 模式，CP2104/Downloader Kit 一插就通 */
     {
         esp_err_t u = bridge_uart_init();
         if (u == ESP_OK) {
-            ESP_LOGI(TAG, "UART transport READY (GPIO4 TX / GPIO5 RX, 115200 8N1)");
+            ESP_LOGI(TAG, "UART transport READY (115200 8N1)");
         } else {
             ESP_LOGW(TAG, "UART init failed: %s — stay with dummy transport", esp_err_to_name(u));
         }
@@ -694,11 +694,17 @@ void app_main(void)
      * 用 esp_psram_is_initialized() 而非 heap_caps_get_free_size(MALLOC_CAP_SPIRAM)
      *   因为 SPIRAM_USE_MEMMAP=y 但 USE_MALLOC=n 时 heap_caps 看不到 PSRAM，
      *   而 esp_psram_is_initialized() 是 bootloader init 后就靠谱的硬件检测。*/
+#if CONFIG_SPIRAM
     s_portal_autopause = !esp_psram_is_initialized();
     ESP_LOGI(TAG, "portal auto-pause = %s (%s PSRAM, size=%d KB)",
              s_portal_autopause ? "ON" : "off",
              s_portal_autopause ? "no" : "has",
              esp_psram_get_size() / 1024);
+#else
+    /* 编译期无 PSRAM（Cardputer ADV 等 S3FN8 板）：portal 自动暂停省 RAM */
+    s_portal_autopause = true;
+    ESP_LOGI(TAG, "portal auto-pause = ON (no PSRAM, compile-time)");
+#endif
 
     s_portal_resume_timer = xTimerCreate("portal_resume", pdMS_TO_TICKS(10000),
                                           pdFALSE, NULL, portal_resume_timer_cb);

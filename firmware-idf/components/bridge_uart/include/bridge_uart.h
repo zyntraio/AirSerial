@@ -43,6 +43,21 @@ typedef struct {
  * 握手段本就 115200，之后自动提速）。 */
 #define BRIDGE_UART_DEFAULT_BAUD     115200
 
+/* —— UART 驱动缓冲按板分叉（背压闭环配套）——
+ * 背压零丢字节的条件：RX 侧在途上限 < 拥塞门高水位
+ * （bridge_serial.c CONGEST_HIGH_WATER = 订阅者环 × 42%）。
+ *   ADV：环 16KB → 高水位 6.8KB；RX 在途 = install ring(RX_BUF*2=4KB)+FIFO
+ *        ≈4.2KB < 6.8KB ✓（PSRAM 板 48KB 环 → 20KB 水位 vs 8.2KB 在途 ✓）
+ * TX chunk 仅 64B（TX_MAX_CHUNK，send 同步等排空），TX ring 1KB 足够；
+ * PSRAM 板 8KB 是历史冗余，无 PSRAM 板省 7KB 内部 RAM。 */
+#if defined(CONFIG_BOARD_TYPE_CARD_PUTER_ADV)
+#define BRIDGE_UART_TX_BUF      1024
+#define BRIDGE_UART_RX_BUF      2048
+#else
+#define BRIDGE_UART_TX_BUF      8192
+#define BRIDGE_UART_RX_BUF      4096
+#endif
+
 /* Init UART driver + RX task. 调用时 transport 会自动替换 bridge_serial 里的当前 transport */
 esp_err_t bridge_uart_init(void);
 

@@ -12,6 +12,8 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_8mb.csv"
 
 # — 无 PSRAM（S3FN8 无内置 PSRAM，bridge 客户端连接时 portal 自动暂停省 RAM）—
+# base sdkconfig.defaults 开了 SPIRAM=y，此处必须显式关闭（Kconfig 注释不写值不生效）
+# CONFIG_SPIRAM is not set
 
 # — UART —
 CONFIG_UART_ISR_IN_IRAM=y

@@ -30,8 +30,7 @@
 
 #define BRIDGE_UART_QUEUE_SIZE  20
 #define BRIDGE_UART_RX_STACK    4096
-#define BRIDGE_UART_TX_BUF      8192
-#define BRIDGE_UART_RX_BUF      4096
+/* BRIDGE_UART_TX_BUF / RX_BUF 按板分叉定义在 bridge_uart.h */
 
 static bridge_uart_params_t s_params = {
     .baud_rate = BRIDGE_UART_DEFAULT_BAUD,

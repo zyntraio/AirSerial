@@ -47,10 +47,12 @@ static volatile bool s_inited;
 /* P0 端到端拥塞门：任一订阅者环空间低于高水位 → 关门，tx_task 停止从 TX 环
  * 抽数（=停止往物理 UART 送），TX 环涨满后 write() 阻塞 → TCP 接收窗口关闭 →
  * PC 停发，实现零丢字节背压。所有订阅者排空到低水位后开门（迟滞防抖）。
- * 在途上限：UART TX 驱动 8KB + FIFO 128B + UART RX 驱动已收未取 8KB ≈ 16.5KB；
- * 关门在入环后判定，48KB 环 / 20KB 水位留出 ≥16KB 余量。 */
-#define CONGEST_HIGH_WATER   20480  /* 入环后剩余 < 20KB 关门 */
-#define CONGEST_LOW_WATER    32768  /* 剩余 ≥ 32KB 开门（48KB 环，迟滞 12KB） */
+ * ★水位必须随订阅者环尺寸等比缩放！固定 20KB/32KB 在小环（ADV 16KB 无 PSRAM）
+ * 上会永久关门：环总容量 < 高水位 → 收到首字节即关门，永远达不到低水位 →
+ * tx_task 卡死 → TX 方向静默全死（RX 不受影响，正好是回环测不出的盲区）。
+ * 原设计 48KB 环：20KB=42%、32KB=67%，用分数表达式精确还原。 */
+#define CONGEST_HIGH_WATER   (BRIDGE_SERIAL_SUB_RING_SIZE * 5 / 12)  /* ≈42% 关门 */
+#define CONGEST_LOW_WATER    (BRIDGE_SERIAL_SUB_RING_SIZE * 2 / 3)   /* ≈67% 开门 */
 static volatile bool s_congested;
 
 static volatile size_t s_rx_bytes;       /* on_rx 进入管道的字节（≈UART 实收） */
@@ -160,7 +162,8 @@ esp_err_t bridge_serial_init(const bridge_serial_transport_t *tx_transport)
     }
 
     s_inited = true;
-    ESP_LOGI(TAG, "serial pipe ready (tx ring %d bytes, PSRAM)", BRIDGE_SERIAL_RING_SIZE);
+    ESP_LOGI(TAG, "serial pipe ready (tx ring %d bytes, %s)", BRIDGE_SERIAL_RING_SIZE,
+             s_tx_storage ? "PSRAM" : "internal-RAM fallback");
 
     /* v0.3.1: 周期性 stats dump（背压监控基线） */
     xTaskCreate(stats_task_impl, "ser_stats", 2048, NULL, 1, NULL);

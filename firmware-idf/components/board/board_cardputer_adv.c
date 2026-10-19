@@ -170,11 +170,12 @@ static esp_err_t board_lcd_init(void)
     vTaskDelay(pdMS_TO_TICKS(100));
     ESP_ERROR_CHECK(esp_lcd_panel_init(s_panel));
 
-    /* 与原版 Cardputer 同代面板：invert + 横屏修正。
-     * 240x135 原生横屏，不 swap_xy；offset 实机再校 */
+    /* ST7789V2 240x135：CGRAM 内部是 135x240 竖向，横屏必须 swap_xy。
+     * 实机校准（2026-10-19）：invert + swap_xy + mirror_x，gap=(40,53) 显示位置正确 */
     esp_lcd_panel_invert_color(s_panel, true);
+    ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(s_panel, true));
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, true, false));
-    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(s_panel, 40, 53));
+    esp_lcd_panel_set_gap(s_panel, 40, 53);
 
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel, true));
     vTaskDelay(pdMS_TO_TICKS(100));

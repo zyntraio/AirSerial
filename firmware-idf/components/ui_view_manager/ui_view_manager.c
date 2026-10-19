@@ -6,6 +6,7 @@
  */
 
 #include "ui_view_manager.h"
+#include "sdkconfig.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "driver/gpio.h"
@@ -24,6 +25,25 @@
 
 #include <string.h>
 #include <stdio.h>
+
+/* — 按键 GPIO 按板分叉 —
+ * StickS3/N16R8: KEY1=G11, KEY2=G12（G12 做 STATUS/TERMINAL 切换）
+ * Cardputer ADV: 仅 BtnA=G0（顶部按键，兼下载模式），单键切换
+ * PowerHub: 无按键（headless）——注意 GPIO_NUM_x 是枚举不是宏，
+ * 预处理判断必须靠 CONFIG_BOARD_TYPE，不能直接 #if GPIO */
+#if defined(CONFIG_BOARD_TYPE_CARD_PUTER_ADV)
+#define UI_KEY_TOGGLE_GPIO   0
+#define UI_KEY_TOGGLE_NAME   "BtnG0"
+#define UI_HAS_TOGGLE_KEY    1
+#elif defined(CONFIG_BOARD_TYPE_POWERHUB)
+#define UI_KEY_TOGGLE_GPIO   (-1)
+#define UI_KEY_TOGGLE_NAME   "none"
+#define UI_HAS_TOGGLE_KEY    0
+#else
+#define UI_KEY_TOGGLE_GPIO   12
+#define UI_KEY_TOGGLE_NAME   "KEY2"
+#define UI_HAS_TOGGLE_KEY    1
+#endif
 
 /* — 8x16 字体（M5GFX Ascii8x16.h, PROGMEM）— */
 #define PROGMEM
@@ -287,7 +307,8 @@ static void render_status_view(void) {
     draw_string_8x16(0, 4, line, CGA_FG_HUD);
 
     /* 底部提示: 5x7 小字, 版本号在前, 落底 (row 16 → y=128~135, 刚好贴边) */
-    const char *hint = AIRSERIAL_VERSION "   [KEY2]=Terminal";
+    char hint[64];
+    snprintf(hint, sizeof(hint), "%s   [%s]=Terminal", AIRSERIAL_VERSION, UI_KEY_TOGGLE_NAME);
     int hint_len = (int)strlen(hint);
     int hint_col = (F5X7_COLS - hint_len) / 2;
     if (hint_col < 0) hint_col = 0;
@@ -302,7 +323,8 @@ static void render_terminal_view(void) {
     clear_fb(CGA_BG);
 
     /* 标题条 */
-    const char *title = "=== Terminal [KEY2]=Status ===";
+    char title[64];
+    snprintf(title, sizeof(title), "=== Terminal [%s]=Status ===", UI_KEY_TOGGLE_NAME);
     /* 用 5x7 字体写标题，240px 宽正好 40 字符 */
     for (int c = 0; title[c] && c < F5X7_COLS; c++)
         draw_char_5x7(c, 0, title[c], CGA_FG_HUD);
@@ -372,7 +394,7 @@ static void ui_task(void *arg) {
                 vTaskDelay(pdMS_TO_TICKS(20));
                 if (gpio_get_level(msg.key_gpio) == 0) {
                     ESP_LOGI(TAG, "KEY GPIO%d pressed", msg.key_gpio);
-                    if (msg.key_gpio == 12) {
+                    if (msg.key_gpio == UI_KEY_TOGGLE_GPIO) {
                         ui_view_t next = (s_current_view == VIEW_STATUS) ? VIEW_TERMINAL : VIEW_STATUS;
                         ui_view_manager_switch(next);
                     }
@@ -408,11 +430,15 @@ static void ui_task(void *arg) {
 static void status_timer_cb(TimerHandle_t timer) {
     /* 轮询拉取波特率 + PSRAM free + 桥接连接状态（1.5s 一次，不频繁）*/
     s_st.uart_baud = bridge_uart_get_baud();
+#if CONFIG_SPIRAM
     if (esp_psram_is_initialized()) {
         s_st.psram_free_kb = (int)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024);
     } else {
         s_st.psram_free_kb = -1;
     }
+#else
+    s_st.psram_free_kb = -1;   /* 编译期无 PSRAM 的板子直接显示 N/A */
+#endif
     /* CDC/TCP/RFC2217 连接状态直接轮询权威来源（setter 推送曾接线遗漏，恒显 0）*/
     s_st.cdc_count      = bridge_usb_host_is_open() ? 1 : 0;
     s_st.tcp_conns      = bridge_tcp_has_client() ? 1 : 0;
@@ -436,17 +462,22 @@ esp_err_t ui_view_manager_start(void *panel, int hres, int vres, int cols, int r
     s_evt_queue = xQueueCreate(8, sizeof(ui_event_msg_t));
     if (!s_evt_queue) return ESP_ERR_NO_MEM;
 
+#if UI_HAS_TOGGLE_KEY
     gpio_config_t key_cfg = {
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .intr_type = GPIO_INTR_ANYEDGE,  /* 必须开中断！board_keys_init 会 DISABLE */
-        .pin_bit_mask = (1ULL << GPIO_NUM_11) | (1ULL << GPIO_NUM_12),
+        .pin_bit_mask = (1ULL << UI_KEY_TOGGLE_GPIO),
     };
     ESP_ERROR_CHECK(gpio_config(&key_cfg));
     gpio_install_isr_service(0);
-    gpio_isr_handler_add(GPIO_NUM_11, key_isr_handler, (void *)(intptr_t)11);
-    gpio_isr_handler_add(GPIO_NUM_12, key_isr_handler, (void *)(intptr_t)12);
-    ESP_LOGI(TAG, "GPIO11/12 ISR installed (ANYEDGE)");
+    gpio_isr_handler_add(UI_KEY_TOGGLE_GPIO, key_isr_handler,
+                         (void *)(intptr_t)UI_KEY_TOGGLE_GPIO);
+    ESP_LOGI(TAG, "%s (GPIO%d) ISR installed (ANYEDGE)",
+             UI_KEY_TOGGLE_NAME, UI_KEY_TOGGLE_GPIO);
+#else
+    ESP_LOGI(TAG, "no UI key on this board");
+#endif
 
     s_status_timer = xTimerCreate("ui_status", pdMS_TO_TICKS(1500),
                                   pdTRUE, NULL, status_timer_cb);
