@@ -15,8 +15,9 @@ on:
       - '.github/workflows/firmware-build.yml'
   workflow_dispatch:
 
+# 注意：concurrency 在 job 外求值，不能引用 matrix 上下文（GitHub 校验会直接拒绝）
 concurrency:
-  group: firmware-build-${{ github.ref }}-${{ matrix.board }}
+  group: firmware-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
