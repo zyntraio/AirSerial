@@ -225,10 +225,14 @@ static const char s_html[] =
 "</div>"
 "<p style='font-size:11px;color:var(--fg-dim);margin-top:8px'>Tip: Press Ctrl+C / Ctrl+D / Ctrl+Z in the input box to send control characters. Ctrl+Enter sends raw newline.</p>"
 "</div>"
-"<!-- System (placeholder v0.5) -->"
+"<!-- System (v0.4.2 diagnostics) -->"
 "<div class='section' data-section='system'>"
-"<h2>System</h2>"
-"<div class='placeholder'><div class='big-icon'>⚙️</div><p>System settings coming soon — restart, OTA update, crash log export.</p></div>"
+"<h2 data-i18n='system'>System</h2>"
+"<div style='padding:16px;background:var(--bg-2);border:1px solid var(--border);border-radius:var(--radius)'>"
+"<div style='font-size:13px;margin-bottom:6px' data-i18n='diag_title'>Diagnostics</div>"
+"<p style='font-size:12px;color:var(--fg-dim);line-height:1.6' data-i18n='diag_desc'>Download a plain-text report: firmware/board info, memory, WiFi, serial and TCP stats, plus the last 4 KB of logs. Attach it to bug reports.</p>"
+"<a href='/api/diag' style='display:inline-block;margin-top:12px;padding:8px 18px;background:var(--accent);color:var(--bg);border-radius:var(--radius);font-size:13px;font-weight:500' data-i18n='diag_download'>Download diagnostics</a>"
+"</div>"
 "</div>"
 "<!-- Tunnel (placeholder v0.9) -->"
 "<div class='section' data-section='tunnel'>"
@@ -278,6 +282,7 @@ static const char s_html[] =
 "saved_forget:\"Forget\",saved_close:\"Close\","
 "serial_title:\"Serial Bridge\",serial_placeholder:\"Serial port settings coming soon.\","
 "system_title:\"System\",system_placeholder:\"System settings coming soon.\","
+"diag_title:\"Diagnostics\",diag_desc:\"Download a plain-text report: firmware/board info, memory, WiFi, serial and TCP stats, plus the last 4 KB of logs. Attach it to bug reports.\",diag_download:\"Download diagnostics\","
 "tunnel_title:\"Remote Tunnel\",tunnel_placeholder:\"Remote access tunnel v0.9.\","
 "ai_title:\"AI Integration\",ai_placeholder:\"AI planned.\","
 "err_connect:\"Connection failed: \",err_unknown:\"unknown\",scan_none:\"No networks found, retry?\","
@@ -294,6 +299,7 @@ static const char s_html[] =
 "saved_forget:\"忘记\",saved_close:\"关闭\","
 "serial_title:\"串口桥\",serial_placeholder:\"串口参数设置即将上线。\","
 "system_title:\"系统\",system_placeholder:\"系统设置即将上线。\","
+"diag_title:\"诊断导出\",diag_desc:\"下载纯文本报告：固件/板型信息、内存、WiFi、串口与 TCP 统计，以及最近 4KB 日志。提 issue 时请附上此文件。\",diag_download:\"下载诊断报告\","
 "tunnel_title:\"远程隧道\",tunnel_placeholder:\"远程隧道 v0.9 上线。\","
 "ai_title:\"AI 集成\",ai_placeholder:\"AI 功能规划中。\","
 "err_connect:\"连接失败: \",err_unknown:\"未知\",scan_none:\"没扫到网络,重试?\","
@@ -314,7 +320,7 @@ static const char s_html[] =
 "async function updateUsbStatus(){const u=await apiGet(\"/api/usb/host_status\");if(!u)return;const dot=document.getElementById(\"uhDot\");if(dot){const mode=document.getElementById(\"uhMode\");const en=document.getElementById(\"uhEnable\");const dis=document.getElementById(\"uhDisable\");if(u.host_enabled){dot.style.background=\"var(--danger)\";mode.textContent=\"Host mode (risky — monitor will disconnect)\";en.style.display=\"none\";dis.style.display=\"inline-block\"}else{dot.style.background=\"var(--ok)\";mode.textContent=\"Device mode (safe — monitor available)\";en.style.display=\"inline-block\";dis.style.display=\"none\"}}const d=await apiGet(\"/api/usb/debug\");const b=document.getElementById(\"cloneBanner\");if(d&&d.ch340_clone){b.textContent=L(\"clone_warn\").replace(\"%V\",d.ch340_ver||\"?\");b.style.display=\"block\"}else{b.style.display=\"none\"}}"
 "async function enableUsbHost(){if(!confirm(\"Enable USB Host?\\n\\nThis will reboot the device and the monitor will disconnect.\\nThe serial console is lost until Host mode is disabled.\"))return;const r=await apiPost(\"/api/usb/host_on\",{});if(r&&r.ok){document.getElementById(\"uhEnable\").disabled=true;document.getElementById(\"uhEnable\").textContent=\"Rebooting...\"}else alert(\"Failed: \"+(r&&r.error?r.error:\"unknown\"))}"
 "async function disableUsbHost(){const r=await apiPost(\"/api/usb/host_off\",{});if(r&&r.ok){document.getElementById(\"uhDisable\").disabled=true;document.getElementById(\"uhDisable\").textContent=\"Rebooting...\"}else alert(\"Failed: \"+(r&&r.error?r.error:\"unknown\"))}"
-"async function updateStatus(){const s=await apiGet(\"/api/status\");if(!s)return;features=new Set(s.features||[]);tabs.forEach(t=>{const tab=t.dataset.tab;const map={wifi:\"wifi_connect\",serial:\"serial_config\",system:\"system_restart\",tunnel:\"tunnel\",ai:\"ai\"};t.classList.toggle(\"hidden\",!features.has(map[tab]||tab))});const dot=document.getElementById(\"wifiDot\");dot.classList.toggle(\"on\",s.sta_connected);dot.classList.toggle(\"off\",!s.sta_connected);document.getElementById(\"wifiLabel\").textContent=s.sta_connected?(s.sta_ssid||L(\"connected\")):(s.ap_active?(L(\"hotspot\")+s.ap_ssid):L(\"offline\"));document.getElementById(\"uptime\").textContent=fmtUptime(s.uptime);document.getElementById(\"ver\").textContent=s.version;document.getElementById(\"ap-info\").textContent=L(\"ap\")+(s.ap_active?(s.ap_ssid+\" (\"+s.ap_ip+\")\"):L(\"inactive\"))}"
+"async function updateStatus(){const s=await apiGet(\"/api/status\");if(!s)return;features=new Set(s.features||[]);tabs.forEach(t=>{const tab=t.dataset.tab;const map={wifi:\"wifi_connect\",serial:\"serial_config\",system:\"system_diag\",tunnel:\"tunnel\",ai:\"ai\"};t.classList.toggle(\"hidden\",!features.has(map[tab]||tab))});const dot=document.getElementById(\"wifiDot\");dot.classList.toggle(\"on\",s.sta_connected);dot.classList.toggle(\"off\",!s.sta_connected);document.getElementById(\"wifiLabel\").textContent=s.sta_connected?(s.sta_ssid||L(\"connected\")):(s.ap_active?(L(\"hotspot\")+s.ap_ssid):L(\"offline\"));document.getElementById(\"uptime\").textContent=fmtUptime(s.uptime);document.getElementById(\"ver\").textContent=s.version;document.getElementById(\"ap-info\").textContent=L(\"ap\")+(s.ap_active?(s.ap_ssid+\" (\"+s.ap_ip+\")\"):L(\"inactive\"))}"
 "tabs.forEach(t=>{t.onclick=()=>{showSection(t.dataset.tab);if(t.dataset.tab===\"serial\")updateUsbStatus()}});"
 "document.getElementById(\"scanBtn\").onclick=doScan;"
 "document.getElementById(\"manualConnectBtn\").onclick=()=>{const ssid=document.getElementById(\"manualSsid\").value.trim();const pw=document.getElementById(\"manualPw\").value.trim();if(!ssid)return;doConnect(ssid,pw)};"
@@ -421,7 +427,7 @@ static esp_err_t api_status_get(httpd_req_t *req)
     n += snprintf(body + n, sizeof(body) - n,
         ",\"ap_ip\":\"%s\"", s_ap_ip);
     n += snprintf(body + n, sizeof(body) - n,
-        ",\"features\":[\"wifi_scan\",\"wifi_connect\",\"wifi_saved\",\"wifi_forget\",\"usb_host\",\"serial_config\"]}");
+        ",\"features\":[\"wifi_scan\",\"wifi_connect\",\"wifi_saved\",\"wifi_forget\",\"usb_host\",\"serial_config\",\"system_diag\"]}");
 
     if (n < 0 || (size_t)n >= sizeof(body)) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "response too large");

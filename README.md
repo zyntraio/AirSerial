@@ -2,7 +2,7 @@
 
 把一台 ESP32-S3 设备变成**无线串口桥**：目标开发板的串口经 WiFi 暴露到局域网，PC 端用 esptool / pyserial / 任意终端远程烧录固件、看日志、交互调试——目标板可以留在现场、机柜里或另一间屋子。
 
-当前版本：**v0.3.1-alpha**（唯一出处 `firmware-idf/components/bridge_core/include/app_version.h`）
+当前版本：**v0.4.2-alpha**（唯一出处 `firmware-idf/components/bridge_core/include/app_version.h`）
 
 ***
 
@@ -21,6 +21,7 @@
 | mDNS 发现         | `airserial-xxxx.local`，服务 `_airserial_tcp._tcp`            |
 | 带外 CLI          | RFC2217 会话内发 `!airsn status` 等命令，不打断串口数据                   |
 | 崩溃遗言            | panic 后重启自报上次死因并落 NVS，可远程读取                                |
+| 诊断导出            | 网页 System 页一键下载 `airserial-diag-*.txt`：版本/板型/堆/WiFi/UART/USB/连接统计/上次 panic/最近日志 |
 
 ***
 
@@ -32,7 +33,8 @@
 | ------------------------------------- | ------- | -------------------------------- |
 | **M5StickS3** | ✅ 全功能验证 | 有屏有 PSRAM,SHARED\_PHY 单 Type-C 口 |
 | **N16R8 DevKit**(S3-WROOM-1U-N16R8公模)   | ✅ 全功能验证 | headless，无屏，有独立OTG接口             |
-| PowerHub / Cardputer ADV              | 📋 计划   | —                                |
+| **PowerHub** | ✅ v0.3.3-alpha | headless，双 Host 口 + A/C 自动回退 + 倒灌检测 + WS2812 状态灯 |
+| **Cardputer ADV** | ✅ v0.4.2-alpha | 无 PSRAM，物理键盘 + 屏 + SD 黑匣子 + USB Host/UART 双路线 |
 
 ### 目标板侧（被远程烧录的设备）
 
@@ -148,7 +150,18 @@ idf.py -B build-sticks3-release `
 idf.py -p COMx -B build-sticks3-release flash
 ```
 
-- 其他已验证板型：换对应的 `sdkconfig.defaults.<board>`（如 `n16r8`）即可。
+- 其他已验证板型（在 `firmware-idf/` 下，产出 `build-<板>/merged-binary.bin`，`0x0` 整片烧录；下列命令与 GitHub Actions 构建矩阵一致，全新 clone 可直接跑）：
+
+```powershell
+# StickS3：跟踪入库的 release 专用配置（-Os + 静默断言 + 16KB TCP 窗口）
+idf.py -B build-sticks3-release -D SDKCONFIG="$PWD\sdkconfig-release-sticks3" build merge-bin
+# 其余三板：sdkconfig.defaults 组合即时生成，生成态 sdkconfig 不入库
+idf.py -B build-n16r8         -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.n16r8"         build merge-bin
+idf.py -B build-powerhub      -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.powerhub"      build merge-bin
+idf.py -B build-cardputer_adv -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.cardputer_adv" build merge-bin
+```
+
+> Cardputer ADV 无 PSRAM，`sdkconfig.defaults.cardputer_adv` 显式 `# CONFIG_SPIRAM is not set`；任何带 `CONFIG_SPIRAM=y` 的配置烧到 ADV 都会启动即 panic（历史上的过期文件 `sdkconfig-cardputer_adv` 即此坑，已删除）。
 
 ## 项目结构
 

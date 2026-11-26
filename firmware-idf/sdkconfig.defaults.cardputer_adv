@@ -18,6 +18,11 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_8mb.csv"
 # — UART —
 CONFIG_UART_ISR_IN_IRAM=y
 
+# — main 任务栈 —
+# 默认 3584 字节在 WiFi 初始化日志链路上余量不足（SD 黑匣子钩子接入后
+# 曾触发 "A stack overflow in task main" panic），提到 4096
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+
 # — Console: USB-SERIAL-JTAG（唯一串口通路）—
 CONFIG_ESP_CONSOLE_UART_DEFAULT=n
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

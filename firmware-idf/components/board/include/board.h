@@ -125,6 +125,21 @@ bool board_has_display(void);
 bool board_has_keyboard(void);
 board_tier_t board_get_tier(void);
 
+/* — 板级键盘（弱符号，板子可覆写）—
+ * 回调在 task 上下文执行，可安全做阻塞 I/O（如 bridge_serial_write）。
+ * 不支持的板返回 ESP_ERR_NOT_SUPPORTED。 */
+typedef void (*board_kbd_input_fn_t)(const uint8_t *data, int len, void *arg);
+esp_err_t board_kbd_init(board_kbd_input_fn_t cb, void *arg);
+bool      board_kbd_is_supported(void);
+
+/* — 键盘修饰键锁定状态（Tier1 UI 显示用，弱符号）—
+ * 无键盘/未实现的板返回 false。 */
+typedef struct {
+    bool shift_locked;   /* Shift 锁定（大写） */
+    bool fn_locked;      /* Fn 锁定 */
+} board_kbd_lock_t;
+bool board_kbd_lock_query(board_kbd_lock_t *out);
+
 /* — AirSerial 替代 USB-UART 桥的 DTR/RTS 带外控制 —
  *   远程烧录路径 B：AirSerial GPIO 直接接目标板 RST/BOOT
  *   active-low（跟标准 UART MODEM 信号一致）

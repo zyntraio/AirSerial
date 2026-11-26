@@ -49,6 +49,17 @@ void esp_reset_reason_set_hint(esp_reset_reason_t hint)
     /* abort_reason 保留预写入值，此时不能清、不能碰 flash */
 }
 
+/* abort_reason 是 RTC_NOINIT 内存：若上次 panic 发生在 systimer 初始化前
+ * （例如 mspi_init），panic handler 可能只写了 magic/reason，abort_reason
+ * 还是上电残留的随机字节。只信任纯可打印 ASCII，其余一律丢弃。 */
+static bool abort_reason_valid(const char *s)
+{
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p > 0x7E) return false;
+    }
+    return true;
+}
+
 /* ---- boot-side restore（正常启动路径） ---- */
 void bridge_crash_try_load_past(void)
 {
@@ -57,6 +68,9 @@ void bridge_crash_try_load_past(void)
     }
 
     char reason_str[64] = {0};
+    if (s_crash_info.abort_reason[0] && !abort_reason_valid(s_crash_info.abort_reason)) {
+        s_crash_info.abort_reason[0] = '\0';
+    }
     switch (s_crash_info.reason) {
     case ESP_RST_PANIC:        strcpy(reason_str, "PANIC"); break;
     case ESP_RST_INT_WDT:      strcpy(reason_str, "INT_WDT"); break;
@@ -86,6 +100,8 @@ void bridge_crash_try_load_past(void)
         nvs_set_i64(h, "uptime_us", s_crash_info.uptime_us);
         if (s_crash_info.abort_reason[0]) {
             nvs_set_str(h, "abort", s_crash_info.abort_reason);
+        } else {
+            nvs_erase_key(h, "abort");   /* 清掉历史上被污染的值 */
         }
         nvs_commit(h);
         nvs_close(h);

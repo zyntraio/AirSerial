@@ -6,9 +6,11 @@ idf_component_register(
         $<$<BOOL:${CONFIG_BOARD_TYPE_STICKS3}>:board_sticks3.c>
         $<$<BOOL:${CONFIG_BOARD_TYPE_N16R8}>:board_n16r8.c>
         $<$<BOOL:${CONFIG_BOARD_TYPE_CARD_PUTER_ADV}>:board_cardputer_adv.c>
+        $<$<BOOL:${CONFIG_BOARD_TYPE_CARD_PUTER_ADV}>:tca8418.c>
         $<$<BOOL:${CONFIG_BOARD_TYPE_POWERHUB}>:board_powerhub.c>
     INCLUDE_DIRS "include"
     REQUIRES esp_lcd esp_driver_uart esp_driver_spi esp_driver_i2c driver ui_cga ui_view_manager efuse esp_psram
+             esp_driver_sdspi fatfs
 )
 
 message(STATUS "[board] CONFIG_BOARD_TYPE_STICKS3=${CONFIG_BOARD_TYPE_STICKS3}")

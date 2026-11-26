@@ -1,0 +1,62 @@
+# AirSerial 四板固件构建矩阵
+# 容器镜像 tag 锁定本地开发同款 ESP-IDF v6.0.3；若该精确 tag 在 Docker Hub 不可用，
+# 可改为浮动分支 tag espressif/idf:release-v6.0（同属 6.0.x 系列）。
+name: firmware-build
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'firmware-idf/**'
+      - '.github/workflows/firmware-build.yml'
+  pull_request:
+    paths:
+      - 'firmware-idf/**'
+      - '.github/workflows/firmware-build.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: firmware-build-${{ github.ref }}-${{ matrix.board }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.board }}
+    runs-on: ubuntu-22.04
+    container: espressif/idf:v6.0.3
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # StickS3：release 调优项（-Os/静默断言/16KB TCP 窗口）只存在于入库的生成态配置
+          - board: sticks3
+            config: '-D SDKCONFIG=$PWD/sdkconfig-release-sticks3'
+          # 其余三板：defaults 组合即时生成（本地验证与生成态 sdkconfig 有效行完全一致）
+          - board: cardputer-adv
+            config: '-D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.cardputer_adv"'
+          - board: powerhub
+            config: '-D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.powerhub"'
+          - board: n16r8
+            config: '-D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.n16r8"'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure and build (merge-bin)
+        working-directory: firmware-idf
+        run: idf.py -B build-ci ${{ matrix.config }} build merge-bin
+
+      - name: Rename merged binary with version
+        working-directory: firmware-idf
+        run: |
+          ver=$(sed -n 's/^#define[[:space:]]\+AIRSERIAL_VERSION[[:space:]]\+"\([^"]*\)".*/\1/p' components/bridge_core/include/app_version.h)
+          test -n "$ver"
+          cp build-ci/merged-binary.bin "airserial-${ver}-${{ matrix.board }}-merged.bin"
+
+      - name: Upload merged binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: airserial-${{ matrix.board }}-merged
+          path: firmware-idf/airserial-*-merged.bin
+          if-no-files-found: error
+          retention-days: 30

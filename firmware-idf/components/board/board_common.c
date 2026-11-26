@@ -99,6 +99,21 @@ __attribute__((weak)) bool board_powerhub_pwr_get(uint16_t *bat_mv, int *pct,
 __attribute__((weak)) uint8_t board_powerhub_usb_mode_get(void) { return 0; }
 __attribute__((weak)) bool    board_powerhub_uart_port_on(void) { return false; }
 
+/* — 板级键盘 默认不支持（弱符号）— */
+__attribute__((weak)) esp_err_t board_kbd_init(board_kbd_input_fn_t cb, void *arg)
+{
+    (void)cb; (void)arg;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+__attribute__((weak)) bool board_kbd_is_supported(void) { return false; }
+
+/* — 键盘锁定状态 默认不支持（弱符号）— */
+__attribute__((weak)) bool board_kbd_lock_query(board_kbd_lock_t *out)
+{
+    (void)out;
+    return false;
+}
+
 /* — AI 能力判断 — */
 bool board_can_ai(void)
 {

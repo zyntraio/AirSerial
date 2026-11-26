@@ -29,6 +29,8 @@
 #include "bridge_serial.h"
 #include "bridge_cfg.h"
 #include "bridge_crash.h"
+#include "bridge_sd_log.h"
+#include "bridge_logbuf.h"
 #include "bridge_web.h"
 #include "bridge_usb_host.h"
 #include "bridge_uart.h"
@@ -42,6 +44,7 @@
 #include "esp_netif.h"
 #include "esp_heap_caps.h"
 #include "esp_psram.h"
+#include "esp_timer.h"
 #include "esp_private/usb_phy.h"
 #include "esp32s3/rom/rtc.h"        /* esp_rom_get_reset_reason：避开 esp_reset_reason() 链接冲突 */
 #include "usb/usb_host.h"
@@ -53,6 +56,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <stdarg.h>
 
 #define TAG "airserial"
 
@@ -68,6 +72,14 @@ static esp_err_t dummy_send_fn(const uint8_t *d, size_t l, void *a)
 static const bridge_serial_transport_t s_dummy_transport = {
     .send = dummy_send_fn, .arg = NULL
 };
+
+/* — 键盘输入 → Tier1 终端输入行；无 Tier1 的板直接透传到 TX 环 — */
+static void kbd_to_serial(const uint8_t *data, int len, void *arg)
+{
+    (void)arg;
+    if (ui_view_manager_kbd_input(data, len)) return;   /* UI 接管（行编辑） */
+    bridge_serial_write(data, len, 0);
+}
 
 /* — SoftAP SSID（启动时补 MAC 后 4 位）— */
 static char s_ap_ssid[33] = "AirSerial";
@@ -180,6 +192,220 @@ static esp_err_t usb_debug_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* —— GET /api/diag —— 一键诊断导出（v0.4.2）——
+ *
+ * 汇总现场状态 + 最近 4KB 日志，text/plain 附件下载。无 SD 板同样可用
+ * （日志来自 bridge_logbuf 常驻 RAM 环）。放在装配层实现：需要 board /
+ * UART / USB Host 等板级信息，保持 bridge_web 的零板级依赖。
+ */
+typedef struct {
+    httpd_req_t *req;
+    char         buf[512];
+    size_t       used;
+    bool         err;
+} diag_writer_t;
+
+static void diag_flush(diag_writer_t *w)
+{
+    if (w->err || w->used == 0) return;
+    if (httpd_resp_send_chunk(w->req, w->buf, w->used) != ESP_OK) w->err = true;
+    w->used = 0;
+}
+
+static void diag_raw(diag_writer_t *w, const char *s, size_t n)
+{
+    while (n > 0 && !w->err) {
+        size_t space = sizeof(w->buf) - w->used;
+        if (space == 0) {
+            diag_flush(w);
+            continue;
+        }
+        size_t k = (n < space) ? n : space;
+        memcpy(w->buf + w->used, s, k);
+        w->used += k;
+        s += k;
+        n -= k;
+    }
+}
+
+static void diag_printf(diag_writer_t *w, const char *fmt, ...)
+{
+    if (w->err) return;
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n > sizeof(line) - 1) n = sizeof(line) - 1;
+    diag_raw(w, line, (size_t)n);
+}
+
+/* 4KB 日志尾部缓冲放静态区（httpd 任务栈 8KB，不能上栈）；
+ * 互斥防止两个并发 /api/diag 请求互相踩缓冲 */
+static char s_diag_log_tail[4096];
+static SemaphoreHandle_t s_diag_log_lock;
+
+static esp_err_t diag_handler(httpd_req_t *req)
+{
+    uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    const board_info_t *bi = board_get_info();
+
+    char fname[80];
+    snprintf(fname, sizeof(fname), "airserial-diag-%s-%us.txt", bi->target, (unsigned)uptime_s);
+    char disp[128];
+    snprintf(disp, sizeof(disp), "attachment; filename=\"%s\"", fname);
+
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    diag_writer_t w = { .req = req };
+
+    diag_printf(&w, "AirSerial diagnostics\n");
+    diag_printf(&w, "=====================\n");
+    diag_printf(&w, "version   : %s\n", AIRSERIAL_VERSION);
+    diag_printf(&w, "board     : %s (%s)\n", bi->name, bi->target);
+    diag_printf(&w, "idf       : %s\n", esp_get_idf_version());
+    diag_printf(&w, "uptime    : %u s\n", (unsigned)uptime_s);
+
+    /* 上次 panic 遗言（NVS，bridge_crash 启动时写入） */
+    {
+        nvs_handle_t h;
+        char reason[32] = "none";
+        char abort_reason[80] = "";
+        int64_t up_us = 0;
+        if (nvs_open("airsn_crash", NVS_READONLY, &h) == ESP_OK) {
+            size_t len = sizeof(reason);
+            if (nvs_get_str(h, "reason", reason, &len) != ESP_OK) strcpy(reason, "none");
+            len = sizeof(abort_reason);
+            if (nvs_get_str(h, "abort", abort_reason, &len) != ESP_OK) abort_reason[0] = '\0';
+            nvs_get_i64(h, "uptime_us", &up_us);
+            nvs_close(h);
+        }
+        diag_printf(&w, "last panic: %s", reason);
+        /* 早期 panic（systimer 未初始化）可能留下垃圾 uptime，超过 30 天视为无效 */
+        if (up_us > 0 && up_us < 30LL * 24 * 3600 * 1000000) {
+            diag_printf(&w, " at %lld.%03lld s",
+                        (long long)(up_us / 1000000), (long long)((up_us / 1000) % 1000));
+        }
+        diag_printf(&w, "\n");
+        /* abort 只信任纯可打印 ASCII（RTC_NOINIT 可能残留随机字节） */
+        bool abort_ok = true;
+        for (const unsigned char *p = (const unsigned char *)abort_reason; *p; p++) {
+            if (*p < 0x20 || *p > 0x7E) {
+                abort_ok = false;
+                break;
+            }
+        }
+        if (abort_reason[0] && abort_ok) diag_printf(&w, "abort     : %s\n", abort_reason);
+    }
+
+    /* 内存 */
+    diag_printf(&w, "\n-- memory --\n");
+    diag_printf(&w, "heap free : %u\n", (unsigned)esp_get_free_heap_size());
+    diag_printf(&w, "heap min  : %u\n", (unsigned)esp_get_minimum_free_heap_size());
+    diag_printf(&w, "largest   : %u (internal 8bit)\n",
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    diag_printf(&w, "psram     : %u free / %u total\n",
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM));
+
+    /* WiFi */
+    bridge_wifi_stats_t ws = {0};
+    bridge_wifi_get_stats(&ws);
+    diag_printf(&w, "\n-- wifi --\n");
+    diag_printf(&w, "sta       : %s ip=%s\n",
+                bridge_wifi_is_connected() ? "connected" : "offline",
+                bridge_wifi_get_ip_str() ? bridge_wifi_get_ip_str() : "-");
+    diag_printf(&w, "ap        : %s ssid=%s ip=%s\n",
+                bridge_wifi_ap_is_active() ? "active" : "off",
+                bridge_wifi_ap_get_ssid() ? bridge_wifi_ap_get_ssid() : "-",
+                bridge_wifi_ap_get_ip() ? bridge_wifi_ap_get_ip() : "-");
+    diag_printf(&w, "events    : got_ip=%u disconnected=%u last_reason=%d\n",
+                (unsigned)ws.got_ip, (unsigned)ws.disconnected, ws.last_reason);
+
+    /* 串口链路 */
+    char uart_dbg[192];
+    size_t u_rx = 0, u_ovf = 0, u_full = 0, u_frame = 0, u_parity = 0, u_brk = 0;
+    bridge_uart_rx_debug(&u_rx, &u_ovf, &u_full, &u_frame, &u_parity, &u_brk);
+    snprintf(uart_dbg, sizeof(uart_dbg),
+             "uart      : ready=%d baud=%u\n"
+             "uart rx   : bytes=%u fifo_ovf=%u buf_full=%u frame_err=%u parity_err=%u break=%u",
+             bridge_uart_is_ready() ? 1 : 0, (unsigned)bridge_uart_get_baud(),
+             (unsigned)u_rx, (unsigned)u_ovf, (unsigned)u_full,
+             (unsigned)u_frame, (unsigned)u_parity, (unsigned)u_brk);
+    diag_printf(&w, "\n-- serial --\n%s\n", uart_dbg);
+    diag_printf(&w, "usb host  : enabled=%d open=%d ch340=%d clone=%d wch=%d\n",
+                s_usb_host_enabled ? 1 : 0, bridge_usb_host_is_open() ? 1 : 0,
+                bridge_usb_host_ch340_version(),
+                bridge_usb_host_ch340_is_clone() ? 1 : 0,
+                bridge_usb_host_is_wch() ? 1 : 0);
+
+    size_t s_rx = 0, s_tx = 0, s_bp = 0, s_drop = 0;
+    bridge_serial_stats(&s_rx, &s_tx, &s_bp, &s_drop);
+    diag_printf(&w, "bridge    : rx=%u tx=%u backpressure=%u tx_drop=%u\n",
+                (unsigned)s_rx, (unsigned)s_tx, (unsigned)s_bp, (unsigned)s_drop);
+    {
+        bridge_serial_sub_stats_t subs[BRIDGE_SERIAL_MAX_SUBSCRIBERS];
+        int n = bridge_serial_sub_stats_all(subs, BRIDGE_SERIAL_MAX_SUBSCRIBERS);
+        for (int i = 0; i < n; i++) {
+            diag_printf(&w, "  sub     : %s active=%d drop=%u space=%u\n",
+                        subs[i].name, subs[i].active ? 1 : 0,
+                        (unsigned)subs[i].drop_cnt, (unsigned)subs[i].space_left);
+        }
+    }
+
+    /* 网络服务 */
+    bridge_tcp_stats_t ts = {0};
+    bridge_tcp_get_stats(&ts);
+    diag_printf(&w, "\n-- services --\n");
+    diag_printf(&w, "tcp:3333  : client=%d accepts=%u kicks=%u dropped_no_client=%u\n",
+                bridge_tcp_has_client() ? 1 : 0,
+                (unsigned)ts.accepts, (unsigned)ts.kicks, (unsigned)ts.dropped_no_client);
+    diag_printf(&w, "rfc2217   : client=%d\n", bridge_rfc2217_has_client() ? 1 : 0);
+    diag_printf(&w, "portal    : %s\n", bridge_web_portal_is_running() ? "running" : "stopped");
+    diag_printf(&w, "sd log    : %s\n", bridge_sd_log_active() ? "active" : "off");
+
+    /* 最近日志（RAM 环，无 SD 也有） */
+    diag_printf(&w, "\n-- last log (RAM ring) --\n");
+    if (s_diag_log_lock
+        && xSemaphoreTake(s_diag_log_lock, pdMS_TO_TICKS(500)) == pdTRUE) {
+        size_t n = bridge_logbuf_snapshot(s_diag_log_tail, sizeof(s_diag_log_tail));
+        if (n == 0) {
+            diag_printf(&w, "(empty)\n");
+        } else {
+            const char *logp = s_diag_log_tail;
+            size_t len = n;
+            /* 环满时最老一行多半被截断，从第一个换行后开始，避免半行乱码 */
+            if (n == sizeof(s_diag_log_tail) - 1) {
+                const char *nl = memchr(logp, '\n', len);
+                if (nl) {
+                    len -= (size_t)(nl + 1 - logp);
+                    logp = nl + 1;
+                }
+            }
+            diag_raw(&w, logp, len);
+            if (len > 0 && logp[len - 1] != '\n') diag_printf(&w, "\n");
+        }
+        xSemaphoreGive(s_diag_log_lock);
+    } else {
+        diag_printf(&w, "(busy)\n");
+    }
+
+    diag_flush(&w);
+    httpd_resp_send_chunk(req, NULL, 0);   /* 结束 chunked 响应 */
+
+    ESP_LOGI(TAG, "[HTTP] GET /api/diag -> %s (%s)", fname, w.err ? "send error" : "ok");
+    return ESP_OK;
+}
+
+static httpd_uri_t s_diag_uri = {
+    .uri     = "/api/diag",
+    .method  = HTTP_GET,
+    .handler = diag_handler,
+};
+
 static httpd_uri_t s_host_on_uri = {
     .uri     = "/api/usb/host_on",
     .method  = HTTP_POST,
@@ -203,6 +429,17 @@ static httpd_uri_t s_debug_uri = {
     .method  = HTTP_GET,
     .handler = usb_debug_handler,
 };
+
+/* portal 每次（重）启动后都要补挂这几个会话外挂 endpoint。
+ * 集中一处，避免三处（boot / AP 兜底 / resume 定时器）漏挂。/api/diag 也在这里。 */
+static void register_extra_uris(void)
+{
+    bridge_web_add_uri_handler(&s_host_on_uri);
+    bridge_web_add_uri_handler(&s_host_off_uri);
+    bridge_web_add_uri_handler(&s_host_status_uri);
+    bridge_web_add_uri_handler(&s_debug_uri);
+    bridge_web_add_uri_handler(&s_diag_uri);
+}
 
 /* —— Bridge 客户端统一协调器 ——
  *
@@ -241,10 +478,7 @@ static void portal_resume_timer_cb(TimerHandle_t t)
     }
     ESP_LOGI(TAG, "portal resume: WiFi STA, no clients → restarting portal");
     if (bridge_web_portal_start(s_ap_ssid, bridge_wifi_get_ip_str()) == ESP_OK) {
-        bridge_web_add_uri_handler(&s_host_on_uri);
-        bridge_web_add_uri_handler(&s_host_off_uri);
-        bridge_web_add_uri_handler(&s_host_status_uri);
-        bridge_web_add_uri_handler(&s_debug_uri);
+        register_extra_uris();
         ESP_LOGI(TAG, "portal resumed ✅");
     } else {
         ESP_LOGE(TAG, "portal resume: start failed, will retry next count→0");
@@ -518,11 +752,7 @@ static void portal_mgr_task(void *arg)
             }
             if (!bridge_web_portal_is_running()) {
                 bridge_web_portal_start(s_ap_ssid, s_ap_ip);
-                /* portal 起了就注册 USB Host 三个开关 endpoint */
-                bridge_web_add_uri_handler(&s_host_on_uri);
-                bridge_web_add_uri_handler(&s_host_off_uri);
-                bridge_web_add_uri_handler(&s_host_status_uri);
-                bridge_web_add_uri_handler(&s_debug_uri);
+                register_extra_uris();
             }
         }
     }
@@ -655,9 +885,17 @@ void app_main(void)
         bridge_crash_try_load_past();
     }
 
+    /* —— 1b. 常驻 RAM 日志环（v0.4.2 /api/diag）——
+     * 必须在 bridge_sd_log_start 之前装：先装的是内层钩子，
+     * SD 黑匣子后装成外层，两份日志互不干扰。 */
+    bridge_logbuf_init();
+
     /* —— 2. board_init — boot_splash + 状态页 + USB 拓扑检测 —— */
     ESP_ERROR_CHECK(board_init());
     /* board_init 内部调了 board_detect_usb_topo()，现在 board_get_usb_topo() 有值了 */
+
+    /* —— 2b. SD 黑匣子（有 SD 槽且可写才启用；失败静默）—— */
+    bridge_sd_log_start("/sdcard");
 
     /* —— 3. USB Host flag —— */
     load_usb_host_flag();
@@ -708,11 +946,24 @@ void app_main(void)
 
     s_portal_resume_timer = xTimerCreate("portal_resume", pdMS_TO_TICKS(10000),
                                           pdFALSE, NULL, portal_resume_timer_cb);
+    /* /api/diag 日志尾部缓冲互斥（portal 起来后才可能被请求） */
+    s_diag_log_lock = xSemaphoreCreateMutex();
     bridge_rfc2217_set_client_callback(bridge_client_cb, (void *)"rfc2217");
     bridge_tcp_set_client_callback(bridge_client_cb, (void *)"tcp");
 
     /* RFC2217 带外控制回调：SET_BAUDRATE → bridge_uart，DTR/RTS 占位 */
     bridge_rfc2217_set_ctrl_callback(rfc2217_ctrl_cb, NULL);
+
+    /* —— 3c. 板级键盘（Cardputer ADV TCA8418；其他板弱符号 NOT_SUPPORTED）——
+     * 按键字节流直接写 bridge_serial TX 环，送达当前 active transport（USB CDC / UART） */
+    if (board_kbd_is_supported()) {
+        esp_err_t k = board_kbd_init(kbd_to_serial, NULL);
+        if (k == ESP_OK) {
+            ESP_LOGI(TAG, "keyboard ready");
+        } else {
+            ESP_LOGW(TAG, "keyboard init failed: %s", esp_err_to_name(k));
+        }
+    }
 
     /* —— 4. WiFi —— */
     esp_err_t wifi_ret = bridge_wifi_init();
@@ -747,10 +998,7 @@ void app_main(void)
          * 之前的 bug：STA 模式有保存凭证时完全跳过 portal → HTTP server 挂了 */
         ESP_LOGI(TAG, "starting web portal + USB Host handlers");
         bridge_web_portal_start(s_ap_ssid, bridge_wifi_ap_is_active() ? "192.168.4.1" : bridge_wifi_get_ip_str());
-        bridge_web_add_uri_handler(&s_host_on_uri);
-        bridge_web_add_uri_handler(&s_host_off_uri);
-        bridge_web_add_uri_handler(&s_host_status_uri);
-        bridge_web_add_uri_handler(&s_debug_uri);
+        register_extra_uris();
     }
 
     /* —— 5. USB Host —— */

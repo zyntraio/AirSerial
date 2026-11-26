@@ -45,6 +45,11 @@ void ui_view_manager_switch(ui_view_t view);
  * 内部 ring buffer，丢最老数据不丢新数据 */
 void ui_view_manager_push_serial(const uint8_t *data, int len);
 
+/* — 物理键盘输入（Tier1 板）—
+ * 返回 true 表示 UI 已接管（进输入行编辑，回车才发送）；
+ * 返回 false 表示本板无 Tier1 终端，调用方应直接透传到串口。 */
+bool ui_view_manager_kbd_input(const uint8_t *data, int len);
+
 /* — STATUS view 内容更新 —
  * WiFi STA IP / USB Host 状态 / 连接数 */
 typedef enum {
