@@ -45,7 +45,11 @@ jobs:
 
       - name: Configure and build (merge-bin)
         working-directory: firmware-idf
-        run: idf.py -B build-ci ${{ matrix.config }} build merge-bin
+        # docker exec 不执行镜像 entrypoint，工具链变量不会自动注入（表现为 idf.py
+        # 退出码 127），必须在本步骤内显式 source 一次 export.sh。
+        run: |
+          . ${IDF_PATH:-/opt/esp/idf}/export.sh
+          idf.py -B build-ci ${{ matrix.config }} build merge-bin
 
       - name: Rename merged binary with version
         working-directory: firmware-idf
